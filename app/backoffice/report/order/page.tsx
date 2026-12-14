@@ -31,6 +31,9 @@ interface ReportOrder {
   paymenttype: number | string | null; // number = ประเภทการชำระของ POS (1-4), string = ช่องทางชำระของออเดอร์ Online (เช่น "Credit Card"), null = แสดง "-"
   ordertype?: number;           // 0 = Online, 1 = Offline
   orderchannel?: string;        // "Online" | "Offline"
+  // ออเดอร์จาก /api/pos/orderinsert (POS_Server 1.0.14)
+  terminalid?: string | null;
+  transactionid?: string | null;
   // แบ่งชำระ / คืนเงิน (ออเดอร์ Offline)
   issplit?: boolean;
   paymentstatus?: number | null; // 1 = ชำระครบ, 3 = คืนเงินแล้ว
@@ -170,12 +173,11 @@ export default function Reportorder() {
   const orderChannel = (order: { ordertype?: number; orderchannel?: string }) =>
     order.orderchannel || (Number(order.ordertype) === 0 ? "Online" : "Offline");
 
-  // ตัวเลือกร้านพิเศษ (เฉพาะ Admin): ทั้งหมด = ทุกร้าน, Online = ออเดอร์จาก /api/pos/orderinsert
+  // ตัวเลือกร้านพิเศษ (เฉพาะ Admin): ทั้งหมด = ทุกร้าน
+  // (ยกเลิกตัวเลือก "Online" แล้ว : ออเดอร์จาก /api/pos/orderinsert ผูกกับร้านจริง แสดงในรายงานของร้านนั้น)
   const SHOP_ALL = "all";
-  const SHOP_ONLINE = "online";
   const adminShopOptions = [
     { value: SHOP_ALL, label: "ทั้งหมด" },
-    { value: SHOP_ONLINE, label: "Online" },
   ];
 
   const searchRef = useRef(searchOrder); // สร้าง ref เก็บค่า search
@@ -675,7 +677,7 @@ export default function Reportorder() {
       return;
     }
 
-    const headers = ['เวลา วันที่', 'ร้าน', 'หมายเลขบิล', 'สถานะรายการ', 'ราคารวม', 'Vat 7%', 'ส่วนลด', 'ราคารวมสุทธิ', 'การชำระ', 'สถานะการชำระ', 'เลขธุรกรรม'];
+    const headers = ['เวลา วันที่', 'ร้าน', 'หมายเลขบิล', 'สถานะรายการ', 'ราคารวม', 'Vat 7%', 'ส่วนลด', 'ราคารวมสุทธิ', 'การชำระ', 'สถานะการชำระ', 'เลขธุรกรรม', 'Terminal ID'];
     const rows = reportorders.map((order: ReportOrder) => [
       escapeCSV(order.ordertimestamp),
       escapeCSV(order.shopnameth || "-"),
@@ -687,7 +689,8 @@ export default function Reportorder() {
       escapeCSV(order.orderpricenet),
       escapeCSV(paymentLabel(order.paymenttype)),
       escapeCSV(order.isrefunded ? `คืนเงินแล้ว${order.refundreason ? ` (${order.refundreason})` : ""}` : (order.paymentstatusname || "-")),
-      escapeCSV((order.payments || []).map((p) => p.transactionid).join(" | ") || "-")
+      escapeCSV((order.payments || []).map((p) => p.transactionid).join(" | ") || order.transactionid || "-"),
+      escapeCSV(order.terminalid || "-")
     ]);
 
     const csvContent = [
@@ -732,7 +735,12 @@ export default function Reportorder() {
         const productLines = receiptOrder?.products?.length || 0;
         const payLines: PaymentLine[] = receiptOrder?.payments || [];
         // แบ่งชำระ: 1 บรรทัดต่อช่องทาง + เลขธุรกรรม ; คืนเงิน: 3 บรรทัด
-        const paymentExtra = (payLines.length > 1 ? payLines.length * 2 : 1) + (receiptOrder?.isrefunded ? 3 : 0);
+        // ออเดอร์จาก orderinsert: Terminal ID / Transaction ID / เลขธุรกรรมการชำระ
+        const onlineInfoLines =
+          (receiptOrder?.terminalid ? 1 : 0) +
+          (receiptOrder?.transactionid ? 1 : 0) +
+          (!payLines.length && receiptOrder?.paymenttransactionnumber ? 1 : 0);
+        const paymentExtra = (payLines.length > 1 ? payLines.length * 2 : 1) + (receiptOrder?.isrefunded ? 3 : 0) + onlineInfoLines;
         const extraHeight = (productLines + paymentExtra) * lineHeight;
         const totalHeight = baseHeight + extraHeight;
 
@@ -828,7 +836,18 @@ export default function Reportorder() {
           doc.text(`หมายเลขใบเสร็จ: ${receiptOrder.receiptnumber || "-"}`, margin, yPosition);
           yPosition += lineHeight;
           doc.text(`สถานะรายการ: ${orderChannel(receiptOrder)}`, margin, yPosition);
-          yPosition += lineHeight+2;
+          yPosition += lineHeight;
+          if (receiptOrder.terminalid) {
+            doc.text(`Terminal ID: ${receiptOrder.terminalid}`, margin, yPosition);
+            yPosition += lineHeight;
+          }
+          if (receiptOrder.transactionid) {
+            doc.setFontSize(10);
+            doc.text(`Transaction ID: ${receiptOrder.transactionid}`, margin, yPosition);
+            doc.setFontSize(12);
+            yPosition += lineHeight;
+          }
+          yPosition += 2;
           
           // Financial Details
           const rightAlignX = pageWidth - margin;
@@ -874,6 +893,12 @@ export default function Reportorder() {
             if (payLines.length === 1) {
               doc.setFontSize(10);
               doc.text(`เลขธุรกรรม: ${payLines[0].transactionid}${payLines[0].refno ? ` (Ref ${payLines[0].refno})` : ""}`, margin, yPosition - 1);
+              doc.setFontSize(12);
+              yPosition += lineHeight * 0.8;
+            } else if (receiptOrder.paymenttransactionnumber) {
+              // ออเดอร์จาก orderinsert: เลขธุรกรรมการชำระ (payment.transactionNumber)
+              doc.setFontSize(10);
+              doc.text(`เลขธุรกรรม: ${receiptOrder.paymenttransactionnumber}`, margin, yPosition - 1);
               doc.setFontSize(12);
               yPosition += lineHeight * 0.8;
             }
@@ -1075,26 +1100,18 @@ export default function Reportorder() {
           </div>
 
           {/* หมายเหตุการ์ดยอดรวม: แสดงทุก user (ออเดอร์ Online ของแต่ละร้านแสดงในตารางแต่ไม่นับรวมยอด) */}
-          {shopid !== SHOP_ONLINE && (
-            <p
+          <p
               className="self-center min-w-0 max-w-[420px] text-[12px] xl:text-[13px] leading-snug text-oxbowteal opacity-80"
               title="ยอดรวมนับเฉพาะออเดอร์หน้าร้าน (Offline) ที่ออกใบเสร็จแล้ว และไม่ถูกยกเลิก"
             >
               <i className="fa-solid fa-circle-info mr-1"></i>
               ยอดสรุปนับเฉพาะออเดอร์หน้าร้านที่ออกใบเสร็จแล้ว ไม่รวมออเดอร์ Online
-            </p>
-          )}
+          </p>
 
 
         </div>
   
-        {/* Online: แสดงข้อมูลในตารางอย่างเดียว ไม่คำนวณยอดรวม */}
-        {shopid === SHOP_ONLINE ? (
-          <div className="w-full mt-2 mr-2 p-3 rounded-lg border border-oxbowteal bg-hoverteal text-oxbowteal text-[14px] xl:text-[16px]">
-            <i className="fa-solid fa-circle-info mr-2"></i>
-            ออเดอร์ Online แสดงรายการในตารางเท่านั้น ไม่คำนวณยอดรวม
-          </div>
-        ) : (
+        {/* การ์ดยอดสรุป */}
         <div className="w-full grid grid-cols-4 xl:grid-cols-7 mt-2 gap-1 xl:gap-1 pr-2">
           
           {/* รายได้รวมทั้งหมดจากทุกช่องทาง */}
@@ -1175,7 +1192,6 @@ export default function Reportorder() {
             iconpath={"/icon/creait_card.svg"}
           />
         </div>
-)}
 
         {/*table */}
         <div className="mt-2 overflow-auto">
@@ -1263,7 +1279,14 @@ export default function Reportorder() {
                             : reportorder.shopnameth || "-"}
                         </td>
                         {/* <td className='h-12 px-2 truncate'>{`ON${Math.floor(Math.random() * 999999999) + 100000000}`}</td> */}
-                        <td className="h-12 px-2 truncate">
+                        <td
+                          className="h-12 px-2 truncate"
+                          title={[
+                            reportorder.ordernumber,
+                            reportorder.terminalid ? `Terminal ID: ${reportorder.terminalid}` : "",
+                            reportorder.transactionid ? `Transaction ID: ${reportorder.transactionid}` : "",
+                          ].filter(Boolean).join("\n")}
+                        >
                           {(reportorder.ordernumber || "").length > 30
                             ? reportorder.ordernumber.slice(0, 30) + "..."
                             : reportorder.ordernumber}
